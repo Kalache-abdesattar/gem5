@@ -31,6 +31,9 @@ using namespace gem5::ruby::CHI;
 namespace gem5 {
 namespace ruby {
 
+static uint16_t restoreSnpTxnId(std::unordered_map<uint16_t, uint16_t>& map,
+                                uint16_t vip_txn, bool erase);
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Constructor / init
 // ─────────────────────────────────────────────────────────────────────────────
@@ -458,6 +461,8 @@ VIPController::makeRspMsg(const chi_ipc::ChiIpcRsp& m)
             if (it != snp_txnid_to_addr_.end()) {
                 msg->setaddr(it->second);
                 snp_txnid_to_addr_.erase(it);
+                msg->settxnId(static_cast<Addr>(
+                    restoreSnpTxnId(snp_txnid_to_gem5_, m.txn_id, true)));
                 fprintf(stderr, "[VIP] SnpResp txn=0x%03x resp=0x%02x → addr=0x%lx\n",
                         (unsigned)m.txn_id, (unsigned)m.resp,
                         (unsigned long)msg->getaddr());
@@ -480,6 +485,8 @@ VIPController::makeRspMsg(const chi_ipc::ChiIpcRsp& m)
             if (it != snp_txnid_to_addr_.end()) {
                 msg->setaddr(it->second);
                 snp_txnid_to_addr_.erase(it);
+                msg->settxnId(static_cast<Addr>(
+                    restoreSnpTxnId(snp_txnid_to_gem5_, m.txn_id, true)));
             }
         }
         break;
@@ -543,10 +550,13 @@ VIPController::makeDatMsg(const chi_ipc::ChiIpcDat& m, int beat, int beatSz)
     // DAT flits carry no address.  For snoop responses use the snoop TxnId map;
     // for write responses use the write TxnId map.
     Addr addr;
+    uint16_t gem5_txn = m.txn_id;
     if (m.opcode == 0x1 || m.opcode == 0x5) {  // SnpRespData / SnpRespDataPtl
         auto sit = snp_txnid_to_addr_.find(m.txn_id);
         if (sit != snp_txnid_to_addr_.end()) {
             addr = sit->second;
+            gem5_txn = restoreSnpTxnId(snp_txnid_to_gem5_, m.txn_id,
+                                       beat == dataMsgsPerLine - 1);
             // One IPC SnpRespData is split into dataMsgsPerLine gem5 beats, each
             // calling makeDatMsg with the same TxnID.  Erase the address entry
             // only on the LAST beat — erasing on beat 0 made beats 1..N-1 miss
@@ -572,7 +582,7 @@ VIPController::makeDatMsg(const chi_ipc::ChiIpcDat& m, int beat, int beatSz)
                                             : static_cast<Addr>(m.addr);
     }
     msg->setaddr(addr);
-    msg->settxnId(static_cast<Addr>(m.txn_id));
+    msg->settxnId(static_cast<Addr>(gem5_txn));
     msg->setusesTxnId(false);  // datInPort asserts !usesTxnId; routes by addr
 
     // Map dat opcode + resp to gem5 CHIDataType.
@@ -848,7 +858,7 @@ VIPController::packSnp(const CHIRequestMsg* msg)
 {
     chi_ipc::ChiIpcSnp m{};
     m.addr             = static_cast<uint64_t>(msg->getaddr());
-    m.txn_id           = static_cast<uint16_t>(msg->gettxnId());
+    m.txn_id           = allocSnpTxnId();
     m.src_id           = static_cast<uint16_t>(msg->getrequestor().num);
     m.tgt_id           = rtl_src_id_;
     m.fwd_n_id         = static_cast<uint16_t>(msg->getfwdRequestor().num);
@@ -859,7 +869,36 @@ VIPController::packSnp(const CHIRequestMsg* msg)
     m.do_not_data_pull = 0;
     m.opcode           = gem5ToSccSnp(msg->gettype());
     snp_txnid_to_addr_[m.txn_id] = static_cast<Addr>(msg->getaddr());
+    snp_txnid_to_gem5_[m.txn_id] = static_cast<uint16_t>(msg->gettxnId());
     return m;
+}
+
+// A TxnID for a snoop to the RTL, unique among this RN-F's outstanding
+// snoops (12-bit CHI TxnID space).
+uint16_t
+VIPController::allocSnpTxnId()
+{
+    for (int i = 0; i < 4096; ++i) {
+        uint16_t id = next_snp_txnid_;
+        next_snp_txnid_ = (next_snp_txnid_ + 1) & 0xFFF;
+        if (snp_txnid_to_addr_.find(id) == snp_txnid_to_addr_.end())
+            return id;
+    }
+    panic("VIPController %d: no free snoop TxnID (4096 snoops outstanding)",
+          rnf_index_);
+}
+
+// Restore the HN-F's own TxnID on a snoop response; `vip_txn` is the TxnID
+// the snoop was sent to the RTL with.  `erase` drops the entry (last use).
+static uint16_t
+restoreSnpTxnId(std::unordered_map<uint16_t, uint16_t>& map, uint16_t vip_txn,
+                bool erase)
+{
+    auto it = map.find(vip_txn);
+    if (it == map.end()) return vip_txn;
+    uint16_t g = it->second;
+    if (erase) map.erase(it);
+    return g;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

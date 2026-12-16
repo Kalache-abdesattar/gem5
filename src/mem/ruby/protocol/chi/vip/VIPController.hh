@@ -96,6 +96,17 @@ class VIPController : public CHIGenericController
     // not a requestor write TxnId tracked by txnid_to_addr_).
     std::unordered_map<uint16_t, Addr> snp_txnid_to_addr_;
 
+    // The HN-F gives a snoop the TxnID of the request that caused it
+    // (prepareRequest: out_msg.txnId := tbe.txnId), so two snoops to this
+    // RN-F can share a TxnID when two other RN-Fs use the same request
+    // TxnID.  CHI requires Home's outstanding snoops to have unique TxnIDs:
+    // packSnp therefore gives every snoop sent to the RTL a fresh TxnID
+    // (the key of snp_txnid_to_addr_ above) and keeps the HN-F's TxnID
+    // here, restored on the SnpResp / SnpRespData sent back to the HN-F.
+    std::unordered_map<uint16_t, uint16_t> snp_txnid_to_gem5_;
+    uint16_t next_snp_txnid_ = 0;
+    uint16_t allocSnpTxnId();
+
     // Snapshot of the most-recent complete cache-line data sent to the RTL,
     // keyed by cache-line-aligned address.  Used in makeDatMsg to reconstruct
     // the full line when the RTL returns a SnpRespDataPtl (partially dirty):
